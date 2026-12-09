@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { ExternalLink, Folder, Link2, Plus, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ExternalLink, Folder, Link2, Plus, X } from "lucide-react";
 import { api, type NodePublic, type CollectionPublic } from "@/lib/api";
 import {
+  isKnowledge,
   loadCollections,
   resourceError,
   resourceHref,
@@ -15,6 +16,9 @@ import { NodeDate } from "@/components/node-children-table";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { CollectionPicker, ResourcePicker } from "@/components/resource-picker";
+import { ResourceHierarchy } from "@/components/resource-hierarchy";
+import { ResourceMetadata } from "@/components/resource-metadata";
+import { Badge } from "@/components/ui/badge";
 
 export function ResourceConnections({
   node,
@@ -231,35 +235,38 @@ export function ResourceDetails({
   onDelete,
   onClose,
   onChanged,
+  onOpen,
+  onLifecycle,
 }: {
   node: NodePublic;
   canWrite: boolean;
-  onEdit: () => void;
+  onEdit: (node: NodePublic) => void;
   onDelete: () => void;
   onClose: () => void;
   onChanged: () => void;
+  onOpen: (node: NodePublic) => void;
+  onLifecycle: () => void;
 }) {
   const sourceUrl = safeResourceUrl(node.url);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, [node.id]);
   return (
-    <aside
+    <article
       aria-label="Resource details"
       className="min-w-0 self-start rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]"
     >
       <div className="border-b border-[hsl(var(--border))] p-5">
-        <div className="flex items-start justify-between gap-2">
-          <span className="text-xs capitalize text-[hsl(var(--muted-foreground))]">
-            {node.kind}
-            {node.source_name ? ` · ${node.source_name}` : ""}
-          </span>
-          <button
-            aria-label="Close resource details"
-            onClick={onClose}
-            className="rounded p-1 hover:bg-[hsl(var(--muted))]"
-          >
-            <X className="h-4 w-4" />
-          </button>
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="ghost" onClick={onClose}>
+            <ArrowLeft aria-hidden="true" className="h-4 w-4" /> Back to results
+          </Button>
+          <Badge variant="secondary" className="capitalize">{node.kind}</Badge>
+          <Badge variant="outline" className="capitalize">{node.lifecycle_status}</Badge>
         </div>
-        <h2 className="mt-2 break-words text-lg font-semibold">{node.name}</h2>
+        <h2 ref={heading} tabIndex={-1} className="break-words text-xl font-semibold">{node.name}</h2>
+        {node.source_name && <p className="mt-1 text-sm text-[hsl(var(--muted-foreground))]">{node.source_name}</p>}
         {sourceUrl && (
           <a
             href={sourceUrl}
@@ -272,13 +279,16 @@ export function ResourceDetails({
           </a>
         )}
         {canWrite && (
-          <div className="mt-4 flex gap-2">
-            <Button size="sm" variant="outline" onClick={onEdit}>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => onEdit(node)}>
               Edit
             </Button>
-            <Button size="sm" variant="ghost" onClick={onDelete}>
-              Delete
-            </Button>
+            {!isKnowledge(node) && <Button size="sm" variant="outline" onClick={onLifecycle}>
+              {node.lifecycle_status === "active" ? "Retire" : "Restore"}
+            </Button>}
+            {(isKnowledge(node) || node.lifecycle_status !== "active") && <Button size="sm" variant="ghost" onClick={onDelete}>
+              Delete permanently
+            </Button>}
           </div>
         )}
       </div>
@@ -335,6 +345,14 @@ export function ResourceDetails({
           </div>
         )}
         <dl className="grid grid-cols-2 gap-2 text-xs">
+          {!isKnowledge(node) && <>
+            <dt className="text-[hsl(var(--muted-foreground))]">Owner</dt>
+            <dd>{node.owner_email ?? "Unassigned"}</dd>
+            <dt className="text-[hsl(var(--muted-foreground))]">Last observed</dt>
+            <dd>{node.last_seen_at ? <NodeDate value={node.last_seen_at} /> : "Never observed"}{node.last_seen_source && <span className="block break-words">{node.last_seen_source}</span>}</dd>
+            <dt className="text-[hsl(var(--muted-foreground))]">Last reviewed</dt>
+            <dd><NodeDate value={node.reviewed_at} />{node.reviewed_by_email && <span className="block break-words">{node.reviewed_by_email}</span>}</dd>
+          </>}
           <dt className="text-[hsl(var(--muted-foreground))]">
             Source created
           </dt>
@@ -360,6 +378,8 @@ export function ResourceDetails({
             <NodeDate value={node.updated_at} />
           </dd>
         </dl>
+        <ResourceHierarchy key={node.id} node={node} onOpen={onOpen} onEdit={canWrite ? onEdit : undefined} />
+        <ResourceMetadata meta={node.meta} />
         <ResourceConnections
           key={node.id}
           node={node}
@@ -367,6 +387,6 @@ export function ResourceDetails({
           onChanged={onChanged}
         />
       </div>
-    </aside>
+    </article>
   );
 }

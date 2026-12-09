@@ -9,17 +9,30 @@ import { api, type NodePublic, type NodeStats } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { resourceHref } from "@/lib/resources";
 
 export default function DashboardPage() {
   const { activeTeam, user } = useAuth();
-  const [nodes, setNodes] = useState<NodePublic[]>([]);
-  const [stats, setStats] = useState<NodeStats | null>(null);
+  const [recent, setRecent] = useState<{ teamId: string; items: NodePublic[] }>();
+  const [summary, setSummary] = useState<{ teamId: string; stats: NodeStats }>();
+  const [failedTeam, setFailedTeam] = useState<string>();
+  const teamId = activeTeam?.id;
+  const nodes = recent?.teamId === teamId ? recent?.items ?? [] : [];
+  const stats = summary?.teamId === teamId ? summary?.stats : undefined;
 
   useEffect(() => {
-    if (!activeTeam) return;
-    api.nodes.stats(activeTeam.id).then(setStats).catch(() => setStats(null));
-    api.nodes.list(activeTeam.id, { limit: 5 }).then((n) => setNodes(n)).catch(() => {});
-  }, [activeTeam]);
+    if (!teamId) return;
+    let cancelled = false;
+    api.nodes.stats(teamId, { scope: "inventory", lifecycle_status: ["active"] }).then(
+      (value) => { if (!cancelled) setSummary({ teamId, stats: value }); },
+      () => { if (!cancelled) setFailedTeam(teamId); },
+    );
+    api.nodes.list(teamId, { scope: "inventory", lifecycle_status: ["active"], limit: 5 }).then(
+      (items) => { if (!cancelled) setRecent({ teamId, items }); },
+      () => { if (!cancelled) setFailedTeam(teamId); },
+    );
+    return () => { cancelled = true; };
+  }, [teamId]);
 
   const byKind = stats?.by_kind ?? {};
   const kindItems = [
@@ -44,20 +57,21 @@ export default function DashboardPage() {
         </p>
       </div>
 
+      {teamId && failedTeam === teamId && <p role="alert" className="text-sm">Some inventory information could not be loaded.</p>}
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium">Nodes</CardTitle>
+            <CardTitle className="text-sm font-medium">Active inventory</CardTitle>
             <Server className="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{stats?.total ?? 0}</div>
+            <div className="text-2xl font-bold">{stats?.total ?? "—"}</div>
             {stats && (
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {kindItems.map((k) => (
-                  <Badge key={k.kind} variant="secondary" className="text-xs">
-                    {k.label}: {byKind[k.kind] ?? 0}
-                  </Badge>
+                  <Link key={k.kind} href={`/dashboard/inventory?kind=${k.kind}`}>
+                    <Badge variant="secondary" className="text-xs">{k.label} ({byKind[k.kind] ?? 0})</Badge>
+                  </Link>
                 ))}
               </div>
             )}
@@ -117,9 +131,11 @@ export default function DashboardPage() {
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {stats.top_tags.map((t) => (
-                    <Badge key={t.tag} variant="outline" className="text-xs">
-                      {t.tag} <span className="ml-1 text-[hsl(var(--muted-foreground))]">({t.count})</span>
-                    </Badge>
+                    <Link key={t.tag} href={`/dashboard/inventory?tags=${encodeURIComponent(t.tag)}`}>
+                      <Badge variant="outline" className="text-xs">
+                        {t.tag} <span className="ml-1 text-[hsl(var(--muted-foreground))]">({t.count})</span>
+                      </Badge>
+                    </Link>
                   ))}
                 </div>
               )}
@@ -168,12 +184,9 @@ export default function DashboardPage() {
               <Activity className="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
             </CardHeader>
             <CardContent>
-              <div className="text-sm text-[hsl(var(--muted-foreground))]">
-                Coming next: drilldowns (by kind/tag/host) and trend charts.
-              </div>
               <div className="mt-3">
                 <Button asChild variant="outline" size="sm">
-                  <Link href="/dashboard/nodes">Explore nodes</Link>
+                  <Link href="/dashboard/inventory">Explore inventory</Link>
                 </Button>
               </div>
             </CardContent>
@@ -182,18 +195,20 @@ export default function DashboardPage() {
       )}
 
       <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold">Recent nodes</h2>
+        <h2 className="text-lg font-semibold">Recent inventory</h2>
         <Button asChild variant="outline" size="sm">
-          <Link href="/dashboard/nodes">View all</Link>
+          <Link href="/dashboard/inventory">View all</Link>
         </Button>
       </div>
 
-      {nodes.length === 0 ? (
+      {recent?.teamId !== teamId ? (
+        <p className="text-sm text-[hsl(var(--muted-foreground))]">{failedTeam === teamId && teamId ? "Recent inventory is unavailable." : teamId ? "Loading recent inventory…" : "Choose a team to see recent inventory."}</p>
+      ) : nodes.length === 0 ? (
         <Card>
           <CardContent className="py-10 text-center">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">No nodes yet. Add your first one!</p>
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">No active inventory resources.</p>
             <Button asChild className="mt-4">
-              <Link href="/dashboard/nodes">Go to Nodes</Link>
+              <Link href="/dashboard/inventory">Go to Inventory</Link>
             </Button>
           </CardContent>
         </Card>
@@ -204,7 +219,7 @@ export default function DashboardPage() {
               <CardContent className="flex items-center gap-4 py-3">
                 <Server className="h-5 w-5 shrink-0 text-[hsl(var(--muted-foreground))]" />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{n.name}</div>
+                  <Link className="block truncate font-medium hover:underline" href={resourceHref(n)}>{n.name}</Link>
                   <div className="truncate text-xs text-[hsl(var(--muted-foreground))]">
                     {[n.hostname, n.ip, n.url].filter(Boolean).join(" · ") || n.kind}
                   </div>

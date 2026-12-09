@@ -9,6 +9,7 @@ from app.api.routes import (
     invites,
     members,
     nodes,
+    organization,
     register_node,
     registration_tokens,
     teams,
@@ -20,6 +21,7 @@ api_router.include_router(api_tokens.router)
 api_router.include_router(teams.router)
 api_router.include_router(nodes.router)
 api_router.include_router(collections.router)
+api_router.include_router(organization.router)
 api_router.include_router(members.router)
 api_router.include_router(invites.router)
 api_router.include_router(registration_tokens.router)

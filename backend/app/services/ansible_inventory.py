@@ -39,9 +39,13 @@ def build_ansible_inventory(
     if group_strategies is None:
         group_strategies = {"kind", "tag", "parent", "subnet"}
 
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, set[str]] = {}
     hostvars: dict[str, dict] = {}
-    seen_hostnames: dict[str, int] = {}
+    reserved_names = {
+        (node.hostname or "").strip() or node.name
+        for node in nodes
+        if (node.hostname or "").strip() or (node.ip or "").strip()
+    }
     skipped = 0
 
     for node in nodes:
@@ -59,12 +63,14 @@ def build_ansible_inventory(
 
         inv_hostname = hostname if hostname else node.name
 
-        # Disambiguate collisions
-        if inv_hostname in seen_hostnames:
-            seen_hostnames[inv_hostname] += 1
-            inv_hostname = f"{inv_hostname}_{str(node.id)[:8]}"
-        else:
-            seen_hostnames[inv_hostname] = 1
+        # Keep literal names available even if their hosts appear later.
+        if inv_hostname in hostvars:
+            base = f"{inv_hostname}_{str(node.id)[:8]}"
+            inv_hostname = base
+            suffix = 2
+            while inv_hostname in hostvars or inv_hostname in reserved_names:
+                inv_hostname = f"{base}_{suffix}"
+                suffix += 1
 
         hv: dict = {
             "ansible_host": ansible_host,
@@ -91,26 +97,26 @@ def build_ansible_inventory(
         if "kind" in group_strategies:
             gname = f"kind_{sanitize_group_name(node.kind)}"
             if gname:
-                groups.setdefault(gname, []).append(inv_hostname)
+                groups.setdefault(gname, set()).add(inv_hostname)
 
         if "tag" in group_strategies:
             for tag in (node.tags or []):
                 gname = sanitize_group_name(tag)
                 if gname:
-                    groups.setdefault(f"tag_{gname}", []).append(inv_hostname)
+                    groups.setdefault(f"tag_{gname}", set()).add(inv_hostname)
 
         if "parent" in group_strategies:
             if node.parent_node_id and node.parent_node_id in parent_names:
                 pname = sanitize_group_name(parent_names[node.parent_node_id])
                 if pname:
-                    groups.setdefault(f"parent_{pname}", []).append(inv_hostname)
+                    groups.setdefault(f"parent_{pname}", set()).add(inv_hostname)
             else:
-                groups.setdefault("ungrouped", []).append(inv_hostname)
+                groups.setdefault("ungrouped", set()).add(inv_hostname)
 
         if "subnet" in group_strategies and ip:
             sn = _extract_subnet(ip)
             if sn:
-                groups.setdefault(sn, []).append(inv_hostname)
+                groups.setdefault(sn, set()).add(inv_hostname)
 
     inventory: dict = {
         "all": {

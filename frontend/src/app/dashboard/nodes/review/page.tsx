@@ -1,14 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { Archive, CheckCircle2, EyeOff, RefreshCw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
-import { api, ApiError, type MemberPublic, type StaleReviewQueue } from "@/lib/api";
+import { api, ApiError, type MemberPublic, type NodePublic, type TeamPublic, type StaleReviewQueue } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { resourceHref } from "@/lib/resources";
+import { ConfirmResourceAction } from "@/components/resource-batch";
 
 
 function canReview(role: string | null | undefined) {
@@ -25,13 +28,18 @@ function lastSeenLabel(value: string | null) {
 
 export default function StaleInventoryReviewPage() {
   const { activeTeam } = useAuth();
+  return activeTeam ? <StaleReview key={activeTeam.id} activeTeam={activeTeam} /> : <p>Select a team to review stale inventory.</p>;
+}
+
+function StaleReview({ activeTeam }: { activeTeam: TeamPublic }) {
   const [threshold, setThreshold] = useState(30);
   const [queue, setQueue] = useState<StaleReviewQueue | null>(null);
   const [members, setMembers] = useState<MemberPublic[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [ownerUserId, setOwnerUserId] = useState("");
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ status: NodePublic["lifecycle_status"]; items: NodePublic[]; ownerId?: string }>();
+  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const allowed = canReview(activeTeam?.my_role);
 
@@ -73,22 +81,9 @@ export default function StaleInventoryReviewPage() {
     });
   }
 
-  async function decide(status: "active" | "ignored" | "retired") {
-    if (!activeTeam || selected.size === 0) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api.nodes.decideStaleReview(activeTeam.id, {
-        node_ids: [...selected],
-        lifecycle_status: status,
-        owner_user_id: ownerUserId || undefined,
-      });
-      await load();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not save review decision");
-    } finally {
-      setBusy(false);
-    }
+  function prepare(status: NodePublic["lifecycle_status"]) {
+    const items = queue?.nodes.filter((node) => selected.has(node.id));
+    if (items?.length) setPending({ status, items, ownerId: ownerUserId || undefined });
   }
 
   return (
@@ -105,7 +100,11 @@ export default function StaleInventoryReviewPage() {
           <select
             id="stale-threshold"
             value={threshold}
-            onChange={(event) => setThreshold(Number(event.target.value))}
+            onChange={(event) => {
+              setSelected(new Set());
+              setLoading(true);
+              setThreshold(Number(event.target.value));
+            }}
             className="h-9 rounded-md border border-[hsl(var(--border))] bg-transparent px-3 text-sm"
           >
             <option value={7}>7 days</option>
@@ -130,7 +129,9 @@ export default function StaleInventoryReviewPage() {
             <Card key={label}>
               <CardContent className="pt-5">
                 <div className="text-2xl font-semibold">{value}</div>
-                <div className="text-xs text-[hsl(var(--muted-foreground))]">{label}</div>
+                {label === "Ignored" || label === "Retired" ? (
+                  <Link className="text-xs underline" href={`/dashboard/inventory?status=${label.toLowerCase()}`}>{label}</Link>
+                ) : <div className="text-xs text-[hsl(var(--muted-foreground))]">{label}</div>}
               </CardContent>
             </Card>
           ))}
@@ -139,11 +140,13 @@ export default function StaleInventoryReviewPage() {
 
       {error && <div className="rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{error}</div>}
 
-      {selected.size > 0 && allowed && (
+      {notice && <p role="status" className="text-sm">{notice}</p>}
+      {selected.size > 0 && allowed && !loading && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))] p-3">
           <span className="text-sm font-medium">{selected.size} selected</span>
           <select
             value={ownerUserId}
+            aria-label="Assign owner"
             onChange={(event) => setOwnerUserId(event.target.value)}
             className="h-9 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-sm"
           >
@@ -152,13 +155,13 @@ export default function StaleInventoryReviewPage() {
               <option key={member.user_id} value={member.user_id}>{member.full_name || member.email}</option>
             ))}
           </select>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("active")}>
+          <Button size="sm" variant="outline" onClick={() => prepare("active")}>
             <CheckCircle2 className="mr-1.5 h-4 w-4" /> Keep active
           </Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("ignored")}>
+          <Button size="sm" variant="outline" onClick={() => prepare("ignored")}>
             <EyeOff className="mr-1.5 h-4 w-4" /> Ignore
           </Button>
-          <Button size="sm" disabled={busy} onClick={() => decide("retired")} className="bg-red-600 text-white hover:bg-red-700">
+          <Button size="sm" onClick={() => prepare("retired")} className="bg-red-600 text-white hover:bg-red-700">
             <Archive className="mr-1.5 h-4 w-4" /> Retire
           </Button>
         </div>
@@ -180,7 +183,8 @@ export default function StaleInventoryReviewPage() {
                 <th className="px-4 py-3 text-left">
                   <input
                     type="checkbox"
-                    aria-label="Select all stale nodes"
+                    aria-label="Select all visible stale resources"
+                    disabled={!allowed}
                     checked={allSelected}
                     onChange={() => setSelected(allSelected ? new Set() : new Set(queue.nodes.map((node) => node.id)))}
                   />
@@ -199,12 +203,13 @@ export default function StaleInventoryReviewPage() {
                     <input
                       type="checkbox"
                       aria-label={`Select ${node.name}`}
+                      disabled={!allowed}
                       checked={selected.has(node.id)}
                       onChange={() => toggleNode(node.id)}
                     />
                   </td>
                   <td className="px-4 py-3">
-                    <div className="font-medium">{node.name}</div>
+                    <Link href={resourceHref(node)} className="font-medium hover:underline">{node.name}</Link>
                     <div className="text-xs text-[hsl(var(--muted-foreground))]">{node.hostname || node.ip || "No hostname"}</div>
                   </td>
                   <td className="px-4 py-3"><Badge variant="outline">{node.kind}</Badge></td>
@@ -217,6 +222,23 @@ export default function StaleInventoryReviewPage() {
           </table>
         </div>
       )}
+      {pending && <ConfirmResourceAction
+        title={pending.status === "active" ? "Keep active" : pending.status === "ignored" ? "Ignore" : "Retire"}
+        description={pending.ownerId
+          ? `Review ${pending.items.length} listed resources and assign ${members.find((member) => member.user_id === pending.ownerId)?.email ?? "the chosen owner"}.`
+          : `Review ${pending.items.length} listed resources and keep their current owners.`}
+        items={pending.items}
+        onClose={() => setPending(undefined)}
+        onApply={async () => {
+          const result = await api.nodes.decideStaleReview(activeTeam.id, {
+            node_ids: pending.items.map(({ id }) => id),
+            lifecycle_status: pending.status,
+            owner_user_id: pending.ownerId,
+          });
+          setNotice(`${result.affected} of ${pending.items.length} resources updated.`);
+          await load();
+        }}
+      />}
     </div>
   );
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
@@ -72,6 +73,54 @@ class NodePublic(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class NodeBrowseQuery(BaseModel):
+    scope: Literal["inventory", "knowledge", "all"] = "inventory"
+    q: str | None = Field(default=None, max_length=2048)
+    collection_id: uuid.UUID | None = None
+    exclude_collection_id: uuid.UUID | None = None
+    parent_id: uuid.UUID | None = None
+    kind: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    has_url: bool | None = None
+    is_orphan: bool | None = None
+    lifecycle_status: list[Literal["active", "ignored", "retired"]] = Field(
+        default_factory=lambda: ["active"]
+    )
+    stale_after_days: int | None = Field(default=None, ge=1, le=3650)
+    group_roots: bool = False
+    limit: int = Field(default=50, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
+class NodeBrowseItem(NodePublic):
+    child_count: int
+    parent_name: str | None
+
+
+class NodeFacetValue(BaseModel):
+    value: str
+    count: int
+
+
+class NodeBrowseFacets(BaseModel):
+    kinds: list[NodeFacetValue]
+    tags: list[NodeFacetValue]
+
+
+class NodeBrowsePage(BaseModel):
+    nodes: list[NodeBrowseItem]
+    total: int
+    page_total: int
+    next_offset: int | None
+    facets: NodeBrowseFacets
+
+
+class ParentOptionsPage(BaseModel):
+    nodes: list[NodePublic]
+    total: int
+    next_offset: int | None
 
 
 class BulkDeleteRequest(BaseModel):

@@ -19,7 +19,7 @@ export function getAccessToken() {
   return accessToken;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(init.headers as Record<string, string> ?? {}),
@@ -185,6 +185,26 @@ export interface NodeListParams {
   parent_id?: string; limit?: number; offset?: number; kind?: string[];
   has_url?: boolean; tags?: string[]; is_orphan?: boolean;
   lifecycle_status?: string[]; stale_after_days?: number;
+}
+
+export interface BrowseNode extends NodePublic {
+  child_count: number;
+  parent_name: string | null;
+}
+
+export interface ParentOptions {
+  nodes: NodePublic[];
+  total: number;
+  next_offset: number | null;
+}
+
+export interface NodeBrowsePage extends Omit<ParentOptions, "nodes"> {
+  nodes: BrowseNode[];
+  page_total: number;
+  facets: {
+    kinds: { value: string; count: number }[];
+    tags: { value: string; count: number }[];
+  };
 }
 
 export interface NodeLastSeenStats {
@@ -449,11 +469,34 @@ export const api = {
     removeNode(teamId: string, id: string, nodeId: string) { return request<void>(`/api/teams/${teamId}/collections/${id}/nodes/${nodeId}`, { method: "DELETE" }); },
   },
   nodes: {
+    browse(teamId: string, params: URLSearchParams) {
+      return request<NodeBrowsePage>(`/api/teams/${teamId}/nodes/browse?${params}`);
+    },
+    parentOptions(teamId: string, params: URLSearchParams) {
+      return request<ParentOptions>(`/api/teams/${teamId}/nodes/parent-options?${params}`);
+    },
+    async exportBrowseAnsible(teamId: string, params: URLSearchParams) {
+      const inventory = await request<{ _nodebyte_skipped?: number }>(`/api/teams/${teamId}/nodes/browse/export/ansible?${params}`);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(inventory, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "inventory.json";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return inventory._nodebyte_skipped ?? 0;
+    },
     count(teamId: string) {
       return request<{ count: number }>(`/api/teams/${teamId}/nodes/count`);
     },
-    stats(teamId: string) {
-      return request<NodeStats>(`/api/teams/${teamId}/nodes/stats`);
+    stats(teamId: string, filters?: { scope: "inventory" | "knowledge"; lifecycle_status: NodePublic["lifecycle_status"][] }) {
+      const query = new URLSearchParams();
+      if (filters) {
+        query.set("scope", filters.scope);
+        filters.lifecycle_status.forEach((status) => query.append("lifecycle_status", status));
+      }
+      return request<NodeStats>(`/api/teams/${teamId}/nodes/stats${query.size ? `?${query}` : ""}`);
     },
     list(teamId: string, params?: NodeListParams) {
       const qs = new URLSearchParams();

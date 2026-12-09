@@ -10,6 +10,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 from app.models.common import TimestampMixin, UUIDPrimaryKeyMixin
 
+KNOWLEDGE_KINDS = ("document", "channel", "link")
+
 
 class Node(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "nodes"
@@ -20,6 +22,7 @@ class Node(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UUID(as_uuid=True), ForeignKey("inventory_sources.id", ondelete="SET NULL"), nullable=True
     )
     external_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    collector_values: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
 
     parent_node_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),

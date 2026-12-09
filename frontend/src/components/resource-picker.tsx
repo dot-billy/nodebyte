@@ -12,15 +12,20 @@ export function ResourcePicker({
   teamId,
   title,
   exclude = [],
+  excludeCollectionId,
   onPick,
+  onPickMany,
   onClose,
 }: {
   teamId: string;
   title: string;
   exclude?: string[];
-  onPick: (node: NodePublic) => Promise<void>;
+  excludeCollectionId?: string;
   onClose: () => void;
-}) {
+} & (
+  { onPick: (node: NodePublic) => Promise<void>; onPickMany?: never } |
+  { onPick?: never; onPickMany: (nodes: NodePublic[]) => Promise<void> }
+)) {
   const [query, setQuery] = useState("");
   const [nodes, setNodes] = useState<NodePublic[]>([]);
   const [offset, setOffset] = useState(0);
@@ -28,17 +33,21 @@ export function ResourcePicker({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [selected, setSelected] = useState<NodePublic[]>([]);
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError("");
     const timer = setTimeout(() => {
-      api.nodes
-        .list(teamId, { q: query, limit: 50, offset })
-        .then((page) => {
+      const params = new URLSearchParams({ scope: "all", q: query, limit: "50", offset: String(offset) });
+      if (excludeCollectionId) params.set("exclude_collection_id", excludeCollectionId);
+      const result = excludeCollectionId
+        ? api.nodes.browse(teamId, params).then((page) => ({ nodes: page.nodes, more: page.next_offset !== null }))
+        : api.nodes.list(teamId, { q: query, limit: 50, offset }).then((page) => ({ nodes: page, more: page.length === 50 }));
+      result.then((page) => {
           if (!cancelled) {
-            setNodes((previous) => (offset ? [...previous, ...page] : page));
-            setMore(page.length === 50);
+            setNodes((previous) => (offset ? [...previous, ...page.nodes] : page.nodes));
+            setMore(page.more);
           }
         })
         .catch((err) => {
@@ -52,12 +61,12 @@ export function ResourcePicker({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [teamId, query, offset]);
-  async function pick(node: NodePublic) {
+  }, [teamId, query, offset, excludeCollectionId]);
+  async function confirm(callback: () => Promise<void>) {
     setBusy(true);
     setError("");
     try {
-      await onPick(node);
+      await callback();
       onClose();
     } catch (err) {
       setError(resourceError(err));
@@ -83,17 +92,32 @@ export function ResourcePicker({
           {error}
         </p>
       )}
+      {onPickMany && selected.length > 0 && (
+        <div className="mt-3 rounded-lg border border-[hsl(var(--border))] p-3">
+          <p className="text-sm font-medium">{selected.length} selected</p>
+          <ul className="mt-2 flex flex-wrap gap-2" aria-label="Selected resources">
+            {selected.map((node) => <li key={node.id}><Button type="button" size="sm" variant="outline" aria-label={`Remove ${node.name} from selection`} onClick={() => setSelected((current) => current.filter(({ id }) => id !== node.id))}>{node.name} ×</Button></li>)}
+          </ul>
+        </div>
+      )}
       <div className="mt-4 space-y-2">
         {available.map((n) => (
           <button
             key={n.id}
             disabled={busy || loading}
-            onClick={() => pick(n)}
+            aria-pressed={onPickMany ? selected.some(({ id }) => id === n.id) : undefined}
+            onClick={() => {
+              if (onPick) void confirm(() => onPick(n));
+              else setSelected((current) => current.some(({ id }) => id === n.id)
+                ? current.filter(({ id }) => id !== n.id)
+                : current.length < 200 ? [...current, n] : current);
+            }}
             className="block w-full rounded-lg border border-[hsl(var(--border))] p-3 text-left hover:bg-[hsl(var(--muted))] disabled:opacity-50"
           >
             <span className="block text-sm font-medium">{n.name}</span>
             <span className="text-xs text-[hsl(var(--muted-foreground))]">
               {n.kind}
+              {n.lifecycle_status !== "active" ? ` · ${n.lifecycle_status}` : ""}
               {n.summary ? ` · ${n.summary.slice(0, 100)}` : ""}
             </span>
           </button>
@@ -115,6 +139,11 @@ export function ResourcePicker({
           Load more
         </Button>
       )}
+      {onPickMany && <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+        {selected.length >= 200 && <p className="text-sm">200 resources selected. Preview this batch or remove a resource to continue.</p>}
+        <Button type="button" variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button type="button" onClick={() => confirm(() => onPickMany(selected))} disabled={!selected.length || busy}>Review selection</Button>
+      </div>}
     </ResourceModal>
   );
 }

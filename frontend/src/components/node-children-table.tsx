@@ -35,7 +35,7 @@ export function NodeDate({ value }: { value: string | null }) {
 export function NodeChildrenTable({ nodes, onView, onEdit }: {
   nodes: NodePublic[];
   onView: (node: NodePublic) => void;
-  onEdit: (node: NodePublic) => void;
+  onEdit?: (node: NodePublic) => void;
 }) {
   const [sort, setSort] = useState<NodeSort>({ key: "name", direction: "asc" });
   const [tag, setTag] = useState("");
@@ -80,14 +80,14 @@ export function NodeChildrenTable({ nodes, onView, onEdit }: {
             {sortHeader("updated_at", "Date updated")}
             {sortHeader("document_created_at", "Document created")}
             {sortHeader("document_updated_at", "Document updated")}
-            <th scope="col" className="px-3 py-3 text-right font-medium">Actions</th>
+            {onEdit && <th scope="col" className="px-3 py-3 text-right font-medium">Actions</th>}
           </tr>
         </thead>
         <tbody>
           {rows.map((node) => <tr key={node.id} className="border-t border-[hsl(var(--border))] align-top hover:bg-[hsl(var(--muted))]/40">
             <td className="min-w-48 max-w-72 px-3 py-3">
               <button type="button" onClick={() => onView(node)} className="text-left font-medium text-blue-600 hover:underline dark:text-blue-400">{node.name}</button>
-              <div className="my-1"><Badge variant="outline">{node.kind}</Badge></div>
+              <div className="my-1 flex flex-wrap gap-1"><Badge variant="outline">{node.kind}</Badge>{node.lifecycle_status !== "active" && <Badge className="capitalize" variant="secondary">{node.lifecycle_status}</Badge>}</div>
               {node.hostname && <div className="text-xs"><ConnectionLink value={node.hostname} /></div>}
               {node.ip && <div className="break-all text-xs text-[hsl(var(--muted-foreground))]">{node.ip}</div>}
               {node.url && <div className="mt-1 text-xs"><ConnectionLink value={node.url} /></div>}
@@ -102,9 +102,9 @@ export function NodeChildrenTable({ nodes, onView, onEdit }: {
             <td className="px-3 py-3"><NodeDate value={node.updated_at} /></td>
             <td className="px-3 py-3"><NodeDate value={node.document_created_at} /></td>
             <td className="px-3 py-3"><NodeDate value={node.document_updated_at} /></td>
-            <td className="px-3 py-3 text-right"><Button type="button" size="sm" variant="outline" onClick={() => onEdit(node)}>Edit</Button></td>
+            {onEdit && <td className="px-3 py-3 text-right"><Button type="button" size="sm" variant="outline" aria-label={`Edit ${node.name}`} onClick={() => onEdit(node)}>Edit</Button></td>}
           </tr>)}
-          {!rows.length && <tr><td colSpan={8} className="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">{tag ? "No children match this tag." : "No child nodes yet."}</td></tr>}
+          {!rows.length && <tr><td colSpan={onEdit ? 8 : 7} className="px-3 py-8 text-center text-[hsl(var(--muted-foreground))]">{tag ? "No children match this tag." : "No child nodes yet."}</td></tr>}
         </tbody>
       </table>
     </div>

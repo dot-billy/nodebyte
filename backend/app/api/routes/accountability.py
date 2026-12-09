@@ -11,9 +11,7 @@ from app.api.routes.register_node import _validate_token
 from app.core.rate_limit import rate_limit_register_nodes_batch
 from app.core.rbac import require_role
 from app.db.session import get_db
-from app.models.inventory_source import InventorySource
 from app.models.inventory_sync_run import InventorySyncRun
-from app.models.registration_token import RegistrationToken
 from app.models.user import User
 from app.schemas.accountability import (
     AuditEventPage,
@@ -35,9 +33,26 @@ from app.services.inventory_sync import (
     list_inventory_sources,
     list_source_runs,
 )
+from app.services.node_hierarchy import lock_node_hierarchy
+from app.services.registration_tokens import lock_registration_token
 
 machine_router = APIRouter(prefix="/inventory-sync", tags=["inventory-sync"])
 team_router = APIRouter(prefix="/teams/{team_id}", tags=["accountability"])
+
+
+async def _check_apply_status(
+    db: AsyncSession, *, run: InventorySyncRun, retire_missing: bool
+) -> InventorySyncApplyResponse | None:
+    if run.status == "applied" and bool(run.summary.get("retire_missing")) == retire_missing:
+        counts = {key: run.summary[key] for key in ("created", "updated", "unchanged", "retired")}
+        return InventorySyncApplyResponse(run_id=run.id, status="applied", summary=counts)
+    if run.status != "previewed":
+        raise HTTPException(status_code=409, detail="This sync preview is closed or has been applied with different options")
+    if run.expires_at <= datetime.now(timezone.utc):
+        run.status = "expired"
+        await db.commit()
+        raise HTTPException(status_code=409, detail="This sync preview has expired; create a new preview")
+    return None
 
 
 @machine_router.post("/preview", response_model=InventorySyncPreview, status_code=201)
@@ -73,19 +88,15 @@ async def apply_inventory_sync(
     _rl: None = Depends(rate_limit_register_nodes_batch),
 ) -> InventorySyncApplyResponse:
     rt = await _validate_token(db, payload.token)
+    team_id = rt.team_id
     run = await get_sync_run_for_apply(db, run_id=run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Sync preview not found")
-    if run.team_id != rt.team_id:
-        await db.rollback()
+    if run.team_id != team_id or run.registration_token_id != rt.id:
         raise HTTPException(status_code=403, detail="Registration token does not belong to this sync run")
-    if run.status != "previewed":
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="This sync preview has already been applied or closed")
-    if run.expires_at <= datetime.now(timezone.utc):
-        run.status = "expired"
-        await db.commit()
-        raise HTTPException(status_code=409, detail="This sync preview has expired; create a new preview")
+    completed = await _check_apply_status(db, run=run, retire_missing=payload.retire_missing)
+    if completed:
+        return completed
     try:
         counts = await apply_sync_run(db, run=run, rt=rt, retire_missing=payload.retire_missing)
         await db.commit()
@@ -95,21 +106,22 @@ async def apply_inventory_sync(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         await db.rollback()
-        failed = await db.get(InventorySyncRun, run_id)
-        if failed:
+        await lock_node_hierarchy(db, team_id=team_id)
+        failed = await get_team_sync_run(db, team_id=team_id, run_id=run_id, lock=True)
+        if failed and failed.status == "previewed":
             failed.status = "failed"
-            source = await db.get(InventorySource, failed.source_id)
-            if source:
+            source = failed.source
+            if not source.last_success_at or source.last_success_at < failed.created_at:
                 source.last_attempt_at = datetime.now(timezone.utc)
                 source.last_failure_at = datetime.now(timezone.utc)
                 source.last_error = str(exc)[:2000]
-                await record_audit_event(
-                    db, team_id=failed.team_id, actor_type="automation", actor_label=source.name,
-                    action="inventory_sync.failed", resource_type="inventory_sync_run",
-                    resource_id=failed.id, resource_name=source.name,
-                    context={"error": str(exc)[:500]}, inventory_source_id=source.id,
-                    sync_run_id=failed.id,
-                )
+            await record_audit_event(
+                db, team_id=failed.team_id, actor_type="automation", actor_label=source.name,
+                action="inventory_sync.failed", resource_type="inventory_sync_run",
+                resource_id=failed.id, resource_name=source.name,
+                context={"error": str(exc)[:500]}, inventory_source_id=source.id,
+                sync_run_id=failed.id,
+            )
             await db.commit()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -182,19 +194,16 @@ async def apply_inventory_sync_as_user(
     db: AsyncSession = Depends(get_db),
 ) -> InventorySyncApplyResponse:
     await require_role(db, user=user, team_id=team_id, min_role="admin")
+    await lock_node_hierarchy(db, team_id=team_id)
     run = await get_team_sync_run(db, team_id=team_id, run_id=run_id, lock=True)
     if not run:
         raise HTTPException(status_code=404, detail="Sync run not found")
-    if run.status != "previewed":
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="This sync preview has already been applied or closed")
-    if run.expires_at <= datetime.now(timezone.utc):
-        run.status = "expired"
-        await db.commit()
-        raise HTTPException(status_code=409, detail="This sync preview has expired; create a new preview")
+    completed = await _check_apply_status(db, run=run, retire_missing=payload.retire_missing)
+    if completed:
+        return completed
     if not run.registration_token_id:
         raise HTTPException(status_code=409, detail="The registration credential for this preview no longer exists")
-    rt = await db.get(RegistrationToken, run.registration_token_id)
+    rt = await lock_registration_token(db, token_id=run.registration_token_id)
     if not rt or not rt.is_active or rt.is_expired:
         raise HTTPException(status_code=409, detail="The registration credential for this preview is no longer usable")
     try:

@@ -331,11 +331,50 @@ Database integration checks run with `TEST_DATABASE_URL` pointing to a disposabl
 PostgreSQL database. Each test creates and removes its own schema. CI runs these
 checks alongside the existing suite.
 
+## Inventory workspace API
+
+`GET /api/teams/{team_id}/nodes/browse` defaults to active inventory and returns
+`nodes`, `total`, `page_total`, `next_offset`, and kind and tag facets. Change
+the resource scope with `scope=knowledge` or `scope=all`. Use `q` to search,
+and repeat `kind`, `tags`, or `lifecycle_status` to supply multiple values.
+`group_roots=true` pages matching roots while `total` still counts matching
+children. Use `parent_id` to page one branch. Parent names and matching child
+counts come from the full matching set. Use `exclude_collection_id` to find
+resources that are not yet in a collection.
+
+`GET /api/teams/{team_id}/nodes/browse/export/ansible` uses the same filters and
+exports matching hosts across every page. Records with neither IP nor hostname
+are reported in `_nodebyte_skipped`. The original node list and Ansible export
+endpoints remain available for existing integrations.
+
+`GET /api/teams/{team_id}/nodes/stats?scope=inventory&lifecycle_status=active`
+gives Overview the same active inventory scope. Leaving those filters out keeps
+the all-resource statistics used by existing clients.
+
+To browse the archive, repeat `lifecycle_status=ignored&lifecycle_status=retired`.
+Members can restore records with `POST /api/teams/{team_id}/nodes/stale-review/decide`,
+sending their IDs as `node_ids` and `lifecycle_status` as `active`. The stale
+review threshold uses each record's observation date or, for an asset with no
+observations yet, its creation date.
+
+`GET /api/teams/{team_id}/nodes/parent-options` supports `q`, `limit`, and
+`offset` over active inventory. Pass the edited record's ID as `node_id` to
+exclude that record and its descendants. Use `scope=all` when assigning a parent
+from another resource type.
+
 ## Authoritative inventory sync
 
 The Docker, Kubernetes, and LXD collectors now create a server-side preview before
-they apply changes. Each source owns only the records it has previously synchronized,
-so one source cannot retire another source's inventory.
+they apply changes. Provide a stable external ID where available. If the source
+has no match for that ID, a unique hostname of the same kind can match a record
+that is unmanaged or owned by that source. A matching name alone cannot adopt
+a manually curated record. Resolve ambiguous matches before creating a new preview.
+
+Collectors retain manual edits, including removed tags and detached parents.
+Omitted fields and unreported metadata keys keep their existing values.
+An observation refreshes **last seen** separately from record edits and preserves
+ignore and retire decisions. Explicit retirement affects only active records
+missing from that source's reconciled snapshot.
 
 ```bash
 # Preview only; no node mutation
@@ -350,6 +389,10 @@ NODEBYTE_SYNC_MODE=apply NODEBYTE_RETIRE_MISSING=1 ./scripts/docker-inventory.sh
 
 Pending previews can also be reviewed under **Dashboard → Automation** and applied
 by a team owner or admin. The same page shows source health and recent run summaries.
+Apply uses the previewed records and requires a fresh preview when they change
+or a newer snapshot is applied. The same apply request can be retried after a
+timeout. To rotate a source's registration token, revoke the previous token or
+let it expire before previewing with the replacement.
 Every applied mutation is recorded under **Dashboard → Activity**.
 
 ## Personal API Tokens and MCP
@@ -472,3 +515,23 @@ nodebyte/
 ## License
 
 [MIT](LICENSE) — DeltaOps Technology, LLC
+
+## Organize resources
+
+Use **Organize selected** in a resource list to review a batch of tag changes,
+collection membership changes, or moves to a parent or the top level. The
+selection checkbox applies to the current visible page. The preview lists the
+records and field changes before applying them together. If records change
+during review, request a fresh preview.
+
+Open **Organize** in the dashboard to find older Site or Other records that may
+belong in Knowledge. Moving a reference changes its type and keeps its ID,
+URL, source dates, notes, and relationships. **Possible duplicates** groups
+records by normalized web address, hostname, or name for manual review.
+
+Automation clients with member access can post explicit resource IDs and an
+action to `/api/teams/{team_id}/organization/preview`. Submit the same IDs and
+action with the returned `preview_token` to
+`/api/teams/{team_id}/organization/apply` within 15 minutes. Repeating an
+applied request returns its recorded result. Use the paginated `legacy-links`
+and `duplicates` endpoints to list candidates.
