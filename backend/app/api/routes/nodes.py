@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
@@ -18,18 +18,23 @@ from app.schemas.nodes import (
     BulkActionResponse,
     BulkDeleteRequest,
     BulkTagRequest,
+    NodeBrowsePage,
+    NodeBrowseQuery,
     NodeCreate,
     NodePublic,
     NodeStats,
     NodeUpdate,
+    ParentOptionsPage,
     StaleReviewDecision,
     StaleReviewQueue,
 )
 from app.services.ansible_inventory import build_ansible_inventory
 from app.services.collections import get_collection
 from app.services.audit import node_snapshot, record_audit_event
+from app.services.node_hierarchy import lock_node_hierarchy
 from app.services.nodes import (
     apply_stale_review_decision,
+    browse_nodes,
     bulk_delete_nodes,
     bulk_update_tags,
     count_nodes,
@@ -37,8 +42,10 @@ from app.services.nodes import (
     delete_node,
     get_node,
     get_node_stats,
+    get_parent_options,
     get_stale_review_queue,
     list_nodes,
+    list_nodes_for_export,
     update_node,
     validate_parent_node_id,
 )
@@ -60,11 +67,13 @@ async def nodes_count(
 @router.get("/stats", response_model=NodeStats)
 async def nodes_stats(
     team_id: uuid.UUID,
+    scope: Literal["inventory", "knowledge", "all"] | None = None,
+    lifecycle_status: list[Literal["active", "ignored", "retired"]] | None = Query(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NodeStats:
     await require_role(db, user=user, team_id=team_id, min_role="viewer")
-    return await get_node_stats(db, team_id=team_id)
+    return await get_node_stats(db, team_id=team_id, scope=scope, lifecycle_status=lifecycle_status)
 
 
 @router.get("", response_model=list[NodePublic], summary="List nodes")
@@ -103,6 +112,55 @@ async def nodes_list(
     )
 
 
+async def _browse_filters(
+    team_id: uuid.UUID,
+    query: Annotated[NodeBrowseQuery, Query()],
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> NodeBrowseQuery:
+    await require_role(db, user=user, team_id=team_id, min_role="viewer")
+    for collection_id in {query.collection_id, query.exclude_collection_id}:
+        if collection_id is not None and await get_collection(db, team_id=team_id, collection_id=collection_id) is None:
+            raise HTTPException(404, "Collection not found")
+    return query
+
+
+@router.get("/browse", response_model=NodeBrowsePage, summary="Browse a resource workspace")
+async def nodes_browse(
+    team_id: uuid.UUID,
+    query: NodeBrowseQuery = Depends(_browse_filters),
+    db: AsyncSession = Depends(get_db),
+) -> NodeBrowsePage:
+    """Page through active inventory by default, including counts and filter facets.
+
+    Use `group_roots=true` for grouped root paging and `parent_id` to page through
+    a parent's matching children. Use `lifecycle_status=retired&lifecycle_status=ignored`
+    to browse the archive. `total` counts the full matching set, while `page_total`
+    counts the level being paginated.
+    """
+    return await browse_nodes(db, team_id=team_id, query=query)
+
+
+@router.get("/parent-options", response_model=ParentOptionsPage, summary="Search eligible parents")
+async def nodes_parent_options(
+    team_id: uuid.UUID,
+    q: str | None = Query(default=None, max_length=2048),
+    node_id: uuid.UUID | None = None,
+    scope: Literal["inventory", "knowledge", "all"] = "inventory",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ParentOptionsPage:
+    """Find active parent candidates. Pass the edited node ID to exclude its subtree."""
+    await require_role(db, user=user, team_id=team_id, min_role="viewer")
+    if node_id is not None and await get_node(db, team_id=team_id, node_id=node_id) is None:
+        raise HTTPException(404, "Node not found")
+    return await get_parent_options(
+        db, team_id=team_id, q=q, node_id=node_id, scope=scope, limit=limit, offset=offset,
+    )
+
+
 @router.post("", response_model=NodePublic, status_code=201)
 async def nodes_create(
     team_id: uuid.UUID,
@@ -111,6 +169,7 @@ async def nodes_create(
     db: AsyncSession = Depends(get_db),
 ) -> Node:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     data = payload.model_dump()
     try:
         await validate_parent_node_id(
@@ -143,6 +202,7 @@ async def nodes_bulk_delete(
     db: AsyncSession = Depends(get_db),
 ) -> BulkActionResponse:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     rows = await db.execute(select(Node).where(Node.team_id == team_id, Node.id.in_(payload.node_ids)))
     snapshots = [node_snapshot(node) for node in rows.scalars().all()]
     affected = await bulk_delete_nodes(db, team_id=team_id, node_ids=payload.node_ids)
@@ -164,6 +224,7 @@ async def nodes_bulk_tag(
     db: AsyncSession = Depends(get_db),
 ) -> BulkActionResponse:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     affected = await bulk_update_tags(
         db,
         team_id=team_id,
@@ -202,12 +263,37 @@ async def nodes_export_ansible(
         db, team_id=team_id, q=q, kind=kind, has_url=has_url,
         tags=tags, is_orphan=is_orphan, limit=10000, offset=0,
     )
+    return await _ansible_response(db, team_id=team_id, nodes=nodes, groups=groups)
 
+
+@router.get("/browse/export/ansible", summary="Export matching workspace hosts as Ansible inventory")
+async def nodes_browse_export_ansible(
+    team_id: uuid.UUID,
+    query: NodeBrowseQuery = Depends(_browse_filters),
+    groups: list[str] = Query(default=["kind", "tag", "parent", "subnet"]),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """Export all matching hosts using the workspace filters and lifecycle.
+
+    Paging and grouping of the workspace view do not limit this export.
+    Records with neither a hostname nor an IP are counted in `_nodebyte_skipped`.
+    """
+    nodes = await list_nodes_for_export(db, team_id=team_id, query=query)
+    return await _ansible_response(db, team_id=team_id, nodes=nodes, groups=groups)
+
+
+async def _ansible_response(
+    db: AsyncSession,
+    *,
+    team_id: uuid.UUID,
+    nodes: list[Node],
+    groups: list[str],
+) -> JSONResponse:
     parent_names: dict[uuid.UUID, str] = {}
     if "parent" in groups:
         parent_ids = {n.parent_node_id for n in nodes if n.parent_node_id}
         if parent_ids:
-            stmt = select(Node.id, Node.name).where(Node.id.in_(parent_ids))
+            stmt = select(Node.id, Node.name).where(Node.team_id == team_id, Node.id.in_(parent_ids))
             res = await db.execute(stmt)
             parent_names = {row[0]: row[1] for row in res.all()}
 
@@ -245,6 +331,7 @@ async def stale_review_decide(
     db: AsyncSession = Depends(get_db),
 ) -> BulkActionResponse:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     if payload.owner_user_id is not None:
         owner = await db.execute(
             select(Membership.id)
@@ -297,6 +384,7 @@ async def nodes_patch(
     db: AsyncSession = Depends(get_db),
 ) -> Node:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     node = await get_node(db, team_id=team_id, node_id=node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
@@ -336,6 +424,7 @@ async def nodes_delete(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     await require_role(db, user=user, team_id=team_id, min_role="member")
+    await lock_node_hierarchy(db, team_id=team_id)
     node = await get_node(db, team_id=team_id, node_id=node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")

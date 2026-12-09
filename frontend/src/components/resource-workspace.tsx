@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   ChevronRight,
@@ -28,8 +28,11 @@ import {
   resourceHref,
 } from "@/lib/resources";
 import { ResourceDetails } from "@/components/resource-details";
+import { InventoryResults } from "@/components/inventory-results";
+import { ConfirmResourceAction, ResourceBatch, SelectVisible } from "@/components/resource-batch";
 import { CollectionEditor, ResourceEditor } from "@/components/resource-editor";
 import { ResourcePicker } from "@/components/resource-picker";
+import { OrganizationDialog } from "@/components/organization-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -59,7 +62,8 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const selectedId = params.get("resource");
+  const selectedId = view === "collections" ? null : params.get("resource");
+  const opener = useRef<HTMLElement | null>(null);
   const searchQuery = view === "search" ? (params.get("q") ?? "") : "";
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
@@ -74,20 +78,27 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [confirmAction, setConfirmAction] = useState<"delete" | "lifecycle" | null>(null);
+  const [selection, setSelection] = useState(new Set<string>());
   const [selectionError, setSelectionError] = useState("");
   const [editor, setEditor] = useState<NodePublic | "new" | null>(null);
   const [collectionEditor, setCollectionEditor] = useState<
     CollectionPublic | "new" | null
   >(null);
   const [addingExisting, setAddingExisting] = useState(false);
+  const [existingSelection, setExistingSelection] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const canWrite = ["owner", "admin", "member"].includes(team.my_role ?? "");
-  const changed = () => {
+  const changed = (message?: string) => {
+    if (message) setNotice(message);
+    setSelection(new Set());
     setOffset(0);
     setRevision((r) => r + 1);
   };
 
   useEffect(() => {
+    if (view === "inventory") return;
     let cancelled = false;
     setLoading(true);
     setError("");
@@ -107,7 +118,7 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
                 scope:
                   filter === "inventory"
                     ? "inventory"
-                    : view === "inventory" || view === "knowledge"
+                    : view === "knowledge"
                       ? view
                       : undefined,
                 collection_id: collectionId,
@@ -181,11 +192,15 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
 
   function select(node: NodePublic | null) {
     const next = new URLSearchParams(params.toString());
-    if (node) next.set("resource", node.id);
-    else next.delete("resource");
-    router.replace(`${pathname}${next.size ? `?${next}` : ""}`, {
-      scroll: false,
-    });
+    if (node) {
+      if (node.id === selectedId) return;
+      if (!selectedId && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
+      next.set("resource", node.id);
+      router.push(`${pathname}?${next}`, { scroll: true });
+    } else {
+      next.delete("resource");
+      router.replace(`${pathname}${next.size ? `?${next}` : ""}`, { scroll: false });
+    }
   }
   async function saved(node: NodePublic) {
     const creating = editor === "new";
@@ -211,24 +226,23 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
       changed();
     }
   }
-  async function deleteResource() {
-    if (
-      !selected ||
-      !window.confirm(
-        `Delete “${selected.name}”? This removes the NodeByte record and its links, not the original source.`,
-      )
-    )
-      return;
-    setBusy(true);
-    setActionError("");
-    try {
-      await api.nodes.delete(team.id, selected.id);
+  useEffect(() => {
+    if (selectedId || !opener.current) return;
+    opener.current.focus();
+    opener.current = null;
+  }, [selectedId]);
+
+  async function applyResourceAction(node: NodePublic, action: "delete" | "lifecycle") {
+    if (action === "delete") {
+      await api.nodes.delete(team.id, node.id);
       select(null);
-      changed();
-    } catch (err) {
-      setActionError(resourceError(err));
-    } finally {
-      setBusy(false);
+      changed("Resource deleted.");
+    } else {
+      const status = node.lifecycle_status === "active" ? "retired" : "active";
+      const { affected } = await api.nodes.decideStaleReview(team.id, { node_ids: [node.id], lifecycle_status: status });
+      if (!affected) throw new Error("The resource is no longer available.");
+      select(null);
+      changed(status === "active" ? "Resource restored." : "Resource retired.");
     }
   }
   async function deleteCollection() {
@@ -295,7 +309,7 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
         )}
         <span>{headings[view][0]}</span>
       </div>
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      {!selectedId && <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">
             {headings[view][0]}
@@ -305,14 +319,6 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {view === "inventory" && (
-            <Link
-              href="/dashboard/nodes"
-              className="rounded-md border border-[hsl(var(--border))] px-3 py-2 text-sm hover:bg-[hsl(var(--muted))]"
-            >
-              Table view
-            </Link>
-          )}
           {canWrite &&
             (view === "collections" ? (
               <Button
@@ -354,13 +360,15 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
               </>
             ))}
         </div>
-      </div>
+      </div>}
       {actionError && (
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">
           {actionError}
         </p>
       )}
-      {view !== "search" && (
+      {notice && <p role="status" className="text-sm">{notice}</p>}
+      <div className={selectedId ? "hidden" : "space-y-5"} aria-hidden={selectedId ? true : undefined}>
+      {view !== "search" && view !== "inventory" && (
         <label className="relative block max-w-xl">
           <Search className="absolute left-3 top-3 h-4 w-4 text-[hsl(var(--muted-foreground))]" />
           <Input
@@ -376,6 +384,7 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
+              setSelection(new Set());
               setOffset(0);
             }}
           />
@@ -399,6 +408,7 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
               aria-pressed={filter === value}
               onClick={() => {
                 setFilter(value);
+                setSelection(new Set());
                 setOffset(0);
                 select(null);
               }}
@@ -408,13 +418,15 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
           ))}
         </div>
       )}
-      {error ? (
+      {view === "inventory" ? (
+        <InventoryResults teamId={team.id} canWrite={canWrite} revision={revision} onOpen={select} onChanged={changed} />
+      ) : error ? (
         <div
           role="alert"
           className="rounded-lg border border-red-300 p-4 text-sm"
         >
           <p>{error}</p>
-          <Button variant="outline" className="mt-3" onClick={changed}>
+          <Button variant="outline" className="mt-3" onClick={() => changed()}>
             Retry
           </Button>
         </div>
@@ -472,24 +484,38 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
           )}
         </>
       ) : (
-        <div
-          className={`grid items-start gap-5 ${selected || selectLoading || selectionError ? "xl:grid-cols-[minmax(0,1fr)_340px]" : ""}`}
-        >
-          <section
-            aria-label="Resources"
-            aria-busy={loading}
-            className="min-w-0 space-y-3"
-          >
+        <section aria-label="Resources" aria-busy={loading} className="min-w-0 space-y-3">
             {loading && !offset ? (
               <Spinner className="my-8" />
             ) : (
               <>
+                {canWrite && nodes.length > 0 && <>
+                  <ResourceBatch
+                    teamId={team.id}
+                    selected={nodes.filter((node) => selection.has(node.id))}
+                    onClear={() => setSelection(new Set())}
+                    onChanged={changed}
+                    organizationOnly
+                  />
+                  <label className="flex items-center gap-2 text-sm">
+                    <SelectVisible visible={nodes} selected={nodes.filter((node) => selection.has(node.id))} onChange={(checked) => setSelection(new Set(checked ? nodes.map(({ id }) => id) : []))} />
+                    Select visible resources
+                  </label>
+                </>}
                 {nodes.map((node) => (
+                  <div key={node.id} className="flex items-start gap-3 rounded-xl border border-[hsl(var(--border))] px-4 hover:bg-[hsl(var(--muted))]">
+                  {canWrite && <input type="checkbox" className="mt-6" aria-label={`Select ${node.name}`} checked={selection.has(node.id)} onChange={(event) => {
+                    const checked = event.target.checked;
+                    setSelection((current) => {
+                      const next = new Set(current);
+                      if (checked) next.add(node.id);
+                      else next.delete(node.id);
+                      return next;
+                    });
+                  }} />}
                   <button
-                    key={node.id}
                     onClick={() => select(node)}
-                    aria-pressed={selectedId === node.id}
-                    className={`block w-full rounded-xl border p-4 text-left transition-colors ${selectedId === node.id ? "border-blue-500 bg-blue-50 dark:bg-blue-950/40" : "border-[hsl(var(--border))] hover:bg-[hsl(var(--muted))]"}`}
+                    className="block min-w-0 flex-1 py-4 text-left"
                   >
                     <span className="flex items-start gap-3">
                       <ResourceIcon node={node} />
@@ -541,6 +567,7 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
                       </span>
                     )}
                   </button>
+                  </div>
                 ))}
                 {!nodes.length && (
                   <div className="rounded-xl border border-dashed border-[hsl(var(--border))] p-10 text-center">
@@ -575,28 +602,34 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
                 )}
               </>
             )}
-          </section>
-          {selectLoading ? (
-            <Spinner className="my-5" />
-          ) : selectionError ? (
-            <p role="alert" className="text-sm text-red-600 dark:text-red-400">
-              {selectionError}
-            </p>
-          ) : (
-            selected && (
-              <ResourceDetails
-                key={`${selected.id}:${revision}`}
-                node={selected}
-                canWrite={canWrite && !busy}
-                onEdit={() => setEditor(selected)}
-                onDelete={deleteResource}
-                onClose={() => select(null)}
-                onChanged={changed}
-              />
-            )
-          )}
-        </div>
+        </section>
       )}
+      </div>
+      {selectedId && (
+        selectLoading || (!selectionError && selected?.id !== selectedId) ? <Spinner className="my-5" /> :
+        selectionError ? <div role="alert" className="space-y-3">
+          <p className="text-sm text-red-600 dark:text-red-400">{selectionError}</p>
+          <Button variant="outline" onClick={() => select(null)}>Back to results</Button>
+        </div> : selected && <ResourceDetails
+          key={`${selected.id}:${revision}`}
+          node={selected}
+          canWrite={canWrite && !busy}
+          onEdit={setEditor}
+          onDelete={() => setConfirmAction("delete")}
+          onClose={() => select(null)}
+          onChanged={changed}
+          onOpen={select}
+          onLifecycle={() => setConfirmAction("lifecycle")}
+        />
+      )}
+      {confirmAction && selected?.id === selectedId && <ConfirmResourceAction
+        key={selected.id}
+        title={confirmAction === "delete" ? "Delete permanently" : selected.lifecycle_status === "active" ? "Retire" : "Restore"}
+        description={confirmAction === "delete" ? "This removes the listed NodeByte record and its links. Child resources remain." : "Change the lifecycle status of the listed resource."}
+        items={[selected]}
+        onClose={() => setConfirmAction(null)}
+        onApply={() => applyResourceAction(selected, confirmAction)}
+      />}
       {editor && (
         <ResourceEditor
           teamId={team.id}
@@ -622,15 +655,24 @@ function Workspace({ team, view, collectionId }: Props & { team: TeamPublic }) {
       {addingExisting && collectionId && (
         <ResourcePicker
           teamId={team.id}
-          title="Add an existing resource"
+          title="Add existing resources"
           exclude={nodes.map((n) => n.id)}
+          excludeCollectionId={collectionId}
           onClose={() => setAddingExisting(false)}
-          onPick={async (n) => {
-            await api.collections.addNode(team.id, collectionId, n.id);
-            changed();
-          }}
+          onPickMany={async (items) => setExistingSelection(items.map(({ id }) => id))}
         />
       )}
+      {existingSelection && collectionId && <OrganizationDialog
+        teamId={team.id}
+        nodeIds={existingSelection}
+        initialAction="collection"
+        initialCollectionId={collectionId}
+        onClose={() => setExistingSelection(null)}
+        onApplied={() => {
+          setExistingSelection(null);
+          changed("Collection updated.");
+        }}
+      />}
     </div>
   );
 }

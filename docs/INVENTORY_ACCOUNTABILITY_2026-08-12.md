@@ -9,9 +9,12 @@ workflows.
   They retain actor identifiers, resource identity, before/after snapshots, source and
   sync-run context, and timestamps. Secrets and raw credentials are never recorded.
 - A sync preview calculates creates, updates, unchanged records, and missing records
-  without mutating nodes. Previews expire after 30 minutes and can be applied once.
-- Missing records are scoped to nodes previously owned by the same inventory source.
-  Retirement occurs only when `retire_missing=true` is explicitly supplied.
+  without mutating nodes. A preview expires after 30 minutes. An identical retry
+  of a successful apply returns its previous result.
+- Only active records owned by the same source are eligible for missing-record
+  retirement. Set `retire_missing=true` explicitly when applying a reconciled snapshot.
+- An observation updates freshness and keeps lifecycle and review history intact.
+  User-edited fields, manual tags and parents remain under user control.
 - Owners and admins can review and apply pending previews in the Automation UI. The
   registration token is never sent to the browser.
 - Sources report healthy, stale, failing, or never-synced status from their expected
@@ -28,10 +31,11 @@ workflows.
 
 ## Integrity boundaries
 
-- Registration-token team scope is checked on preview and apply.
+- Machine apply requires the token that created the preview.
 - Human apply requires team admin or owner access.
-- Apply locks the run row and rejects replay, expiration, or a revoked/expired source
-  credential.
+- Apply locks the run, revalidates its targets, and rejects expiration, stale
+  snapshots and revoked or expired credentials.
 - Node changes, sync status, source health, and audit events commit atomically.
-- External IDs are unique within a source when present; hostname/name fallback supports
-  existing inventories during first adoption.
+- Lookup first uses the source's external ID. A unique compatible hostname can
+  adopt a legacy inventory record. A name is a fallback only for an existing
+  record already owned by the same source and lacking a stronger incoming identity.

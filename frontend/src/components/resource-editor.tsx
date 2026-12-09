@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ResourceModal } from "@/components/resource-modal";
+import { ParentPicker } from "@/components/parent-picker";
 
 export const resourceInputClass =
   "w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]";
@@ -26,6 +27,7 @@ export function ResourceEditor({
   onSaved: (node: NodePublic) => void;
 }) {
   const [kind, setKind] = useState(node?.kind ?? defaultKind);
+  const [parentId, setParentId] = useState(node?.parent_node_id ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const knowledge = KNOWLEDGE_KINDS.includes(kind);
@@ -53,6 +55,7 @@ export function ResourceEditor({
       const data = {
         name: value("name"),
         kind,
+        parent_node_id: parentId,
         url: value("url") || null,
         hostname: knowledge
           ? (node?.hostname ?? null)
@@ -81,7 +84,9 @@ export function ResourceEditor({
       if (!data.name) throw new Error("Enter a resource name.");
       onSaved(
         node
-          ? await api.nodes.update(teamId, node.id, data)
+          ? await api.nodes.update(teamId, node.id, Object.fromEntries(
+              Object.entries(data).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(node[key as keyof typeof data])),
+            ))
           : await api.nodes.create(teamId, data),
       );
     } catch (err) {
@@ -163,6 +168,7 @@ export function ResourceEditor({
             </div>
           </div>
         )}
+        <ParentPicker teamId={teamId} nodeId={node?.id} value={parentId} onChange={setParentId} disabled={busy} />
         <div>
           <Label htmlFor="resource-summary">Summary</Label>
           <textarea

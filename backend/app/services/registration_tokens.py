@@ -3,46 +3,74 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.opaque_tokens import generate_opaque_token, hash_opaque_token
-from app.models.node import Node
+from app.models.node import KNOWLEDGE_KINDS, Node
 from app.models.registration_token import RegistrationToken
+from app.services.collector_fields import collector_patch, has_legacy_observations, observe_node, reported_parent
+from app.services.nodes import validate_parent_node_id
 
 REGISTRATION_TOKEN_PREFIX = "nb_reg_"  # nosec B105
 
 
-def _merge_unique_strs(existing: list[str] | None, incoming: list[str] | None) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for val in (existing or []) + (incoming or []):
-        if not val:
-            continue
-        if val in seen:
-            continue
-        seen.add(val)
-        out.append(val)
-    return out
+async def lock_registration_token(db: AsyncSession, *, token_id: uuid.UUID) -> RegistrationToken | None:
+    result = await db.execute(
+        select(RegistrationToken)
+        .where(RegistrationToken.id == token_id)
+        .execution_options(populate_existing=True)
+        .with_for_update(of=RegistrationToken)
+    )
+    return result.scalar_one_or_none()
 
 
 async def _find_existing_node_for_registration(db: AsyncSession, *, team_id: uuid.UUID, data: dict) -> Node | None:
+    team_nodes = select(Node).where(Node.team_id == team_id)
+    kind = data.get("kind", "device")
     hostname = data.get("hostname")
     if hostname:
-        res = await db.execute(
-            select(Node).where(Node.team_id == team_id).where(Node.hostname == hostname)
-        )
-        node = res.scalar_one_or_none()
-        if node:
-            return node
+        result = await db.execute(team_nodes.where(Node.hostname == hostname).limit(2).with_for_update(of=Node))
+        matches = list(result.scalars())
+        if len(matches) > 1 or (matches and matches[0].kind != kind):
+            raise ValueError("Hostname matches multiple records or a different resource kind")
+        if matches:
+            return matches[0]
 
-    name = data.get("name")
-    if name:
-        res = await db.execute(select(Node).where(Node.team_id == team_id).where(Node.name == name))
-        return res.scalar_one_or_none()
+    # Older agents registered some resources without a hostname. Match by
+    # name only inside that legacy, unscoped registration path.
+    candidates = team_nodes.where(
+        Node.name == data["name"], Node.kind == kind, Node.inventory_source_id.is_(None)
+    )
+    if hostname:
+        candidates = candidates.where(Node.hostname.is_(None))
+    result = await db.execute(candidates.limit(2).with_for_update(of=Node))
+    matches = list(result.scalars())
+    if len(matches) > 1:
+        raise ValueError("Name matches multiple legacy registration records")
+    return matches[0] if matches else None
 
-    return None
+
+async def _parent_for_registration(
+    db: AsyncSession, *, team_id: uuid.UUID, node: Node | None, data: dict
+) -> uuid.UUID | None:
+    hint = reported_parent(data)
+    if not hint or (node and node.parent_node_id):
+        return None
+    candidates = select(Node.id).where(Node.team_id == team_id, Node.kind.not_in(KNOWLEDGE_KINDS))
+    if node:
+        candidates = candidates.where(Node.id != node.id)
+    result = await db.scalars(candidates.where(Node.hostname == hint).limit(2))
+    parents = list(result)
+    if not parents:
+        result = await db.scalars(candidates.where(Node.name == hint).limit(2))
+        parents = list(result)
+    if len(parents) != 1:
+        return None
+    parent_id = parents[0]
+    await validate_parent_node_id(db, team_id=team_id, node_id=node.id if node else None, parent_node_id=parent_id)
+    return parent_id
 
 
 async def create_registration_token(
@@ -133,93 +161,37 @@ async def register_or_update_node_with_token(
     data: dict,
     allow_create: bool = True,
 ) -> tuple[Node | None, bool]:
-    """
-    Idempotent self-registration.
-
-    If a node already exists for this team (matched by hostname when present, else by name),
-    update it instead of creating a duplicate.
-
-    Returns: (node, created)
-      - node is None only when allow_create=False and no existing node matched.
-    """
-    explicit_parent_hostname = data.pop("parent_hostname", None)
-    meta_incoming = data.get("meta") or {}
-    inferred_parent_hostname = (
-        explicit_parent_hostname
-        or (meta_incoming.get("parent_hostname") if isinstance(meta_incoming, dict) else None)
-        or (meta_incoming.get("docker_host") if isinstance(meta_incoming, dict) else None)
-        or (meta_incoming.get("lxd_host") if isinstance(meta_incoming, dict) else None)
-    )
-
-    parent_hostname = inferred_parent_hostname if isinstance(inferred_parent_hostname, str) and inferred_parent_hostname else None
-
-    parent: Node | None = None
-    if parent_hostname:
-        res = await db.execute(
-            select(Node)
-            .where(Node.team_id == rt.team_id)
-            .where(or_(Node.hostname == parent_hostname, Node.name == parent_hostname))
-        )
-        parent = res.scalar_one_or_none()
-
+    """Register by hostname, maintaining any existing owner's curation."""
     existing = await _find_existing_node_for_registration(db, team_id=rt.team_id, data=data)
+    if existing is None and not allow_create:
+        return None, False
+
     now = datetime.now(timezone.utc)
     rt.last_used_at = now
-
-    if existing:
-        # Update the existing node in-place.
-        existing.name = data.get("name", existing.name)
-        existing.kind = data.get("kind", existing.kind)
-        existing.hostname = data.get("hostname", existing.hostname)
-        existing.ip = data.get("ip", existing.ip)
-        existing.url = data.get("url", existing.url)
-        existing.notes = data.get("notes", existing.notes)
-        existing.tags = _merge_unique_strs(existing.tags, data.get("tags"))
-        existing.meta = {**(existing.meta or {}), **(data.get("meta") or {})}
-
-        # Resolve parent again, excluding self, in case we matched ourselves by name/hostname.
-        if parent and parent.id == existing.id:
-            parent = None
-        if parent_hostname and parent is None:
-            res = await db.execute(
-                select(Node)
-                .where(Node.team_id == rt.team_id)
-                .where(Node.id != existing.id)
-                .where(or_(Node.hostname == parent_hostname, Node.name == parent_hostname))
-            )
-            parent = res.scalar_one_or_none()
-
-        if parent:
-            existing.parent_node_id = parent.id
-            if existing.meta.get("parent_hostname") == parent_hostname:
-                existing.meta.pop("parent_hostname", None)
-        elif parent_hostname and existing.parent_node_id is None:
-            existing.meta.setdefault("parent_hostname", parent_hostname)
-
-        # Avoid async lazy-load during response serialization (MissingGreenlet)
-        # by ensuring updated_at is populated in-memory.
-        existing.updated_at = now
-        existing.last_seen_at = now
-        existing.last_seen_source = "register-node"
-        existing.lifecycle_status = "active"
-        existing.reviewed_at = None
-        existing.reviewed_by_id = None
+    if existing and existing.inventory_source_id:
+        # A legacy heartbeat can identify an already-managed node, while
+        # only its reconciler can update the managed fields.
+        observe_node(existing, now=now, source="register-node", content_changed=False)
         await db.flush()
         return existing, False
 
-    if not allow_create:
-        return None, False
+    parent_id = await _parent_for_registration(db, team_id=rt.team_id, node=existing, data=data)
+    patch, values = collector_patch(
+        existing,
+        data,
+        legacy_managed=has_legacy_observations(existing),
+        parent_id=parent_id,
+    )
+    if existing:
+        for key, value in patch.items():
+            setattr(existing, key, value)
+        existing.collector_values = values
+        observe_node(existing, now=now, source="register-node", content_changed=bool(patch))
+        await db.flush()
+        return existing, False
 
-    if parent:
-        data["parent_node_id"] = parent.id
-    elif parent_hostname:
-        meta = dict(data.get("meta") or {})
-        meta.setdefault("parent_hostname", parent_hostname)
-        data["meta"] = meta
-
-    node = Node(team_id=rt.team_id, **data)
-    node.last_seen_at = now
-    node.last_seen_source = "register-node"
+    node = Node(team_id=rt.team_id, external_id=data.get("external_id"), collector_values=values, **patch)
+    observe_node(node, now=now, source="register-node", content_changed=True)
     db.add(node)
     rt.use_count += 1
     await db.flush()

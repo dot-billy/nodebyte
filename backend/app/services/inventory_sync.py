@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -9,33 +11,182 @@ from sqlalchemy.orm import joinedload
 
 from app.models.inventory_source import InventorySource
 from app.models.inventory_sync_run import InventorySyncRun
-from app.models.node import Node
+from app.models.node import KNOWLEDGE_KINDS, Node
 from app.models.registration_token import RegistrationToken
 from app.schemas.accountability import InventorySyncPreviewRequest
 from app.services.audit import node_snapshot, record_audit_event
-from app.services.registration_tokens import register_or_update_node_with_token
+from app.services.collector_fields import collector_patch, has_legacy_observations, observe_node, reported_parent
 
-SYNC_FIELDS = ("name", "kind", "hostname", "ip", "url", "tags", "meta", "notes", "external_id")
+@dataclass
+class PlannedNode:
+    node_id: uuid.UUID
+    existing: Node | None
+    data: dict
+    patch: dict
+    collector_values: dict
+    legacy_managed: bool
 
 
-def _incoming_snapshot(data: dict) -> dict:
-    return {field: data.get(field) for field in SYNC_FIELDS}
+def _match_node(
+    data: dict,
+    *,
+    source_id: uuid.UUID,
+    by_external_id: dict[str, list[Node]],
+    by_hostname: dict[str, list[Node]],
+    by_source_name: dict[tuple[str, str], list[Node]],
+) -> Node | None:
+    external_id = data.get("external_id")
+    hostname = data.get("hostname")
+    kind = data.get("kind", "device")
+    matches = by_external_id.get(external_id, []) if external_id else []
+    if not matches and hostname:
+        matches = by_hostname.get(hostname, [])
+        if any(node.kind != kind or node.inventory_source_id not in (None, source_id) for node in matches):
+            raise ValueError(f"Hostname '{hostname}' belongs to a different resource kind or source")
+    elif not matches and not external_id:
+        # Some older collectors reported only a name. Restrict this fallback
+        # to records already owned by this source and of the same kind.
+        matches = by_source_name.get((kind, data["name"]), [])
+    if len(matches) > 1:
+        raise ValueError(f"Collector record '{data['name']}' matches multiple inventory records")
+    if matches and matches[0].kind in KNOWLEDGE_KINDS:
+        raise ValueError(f"Collector record '{data['name']}' is linked to a Knowledge resource")
+    return matches[0] if matches else None
 
 
-def _changed_fields(node: Node, data: dict) -> list[str]:
-    changed: list[str] = []
-    for field in SYNC_FIELDS:
-        incoming = data.get(field)
-        current = getattr(node, field)
-        if field == "tags":
-            if sorted(current or []) != sorted(incoming or []):
-                changed.append(field)
-        elif field == "meta":
-            if (current or {}) != (incoming or {}):
-                changed.append(field)
-        elif current != incoming:
-            changed.append(field)
-    return changed
+def _parent_candidates(
+    team_nodes: list[Node], plan: list[PlannedNode]
+) -> tuple[dict[str, list[uuid.UUID]], dict[str, list[uuid.UUID]]]:
+    by_hostname = defaultdict(list)
+    by_name = defaultdict(list)
+    targets = {item.node_id for item in plan}
+    for node in team_nodes:
+        if node.id not in targets and node.kind not in KNOWLEDGE_KINDS:
+            if node.hostname:
+                by_hostname[node.hostname].append(node.id)
+            by_name[node.name].append(node.id)
+    for item in plan:
+        kind = item.existing.kind if item.existing else item.patch["kind"]
+        if kind in KNOWLEDGE_KINDS:
+            continue
+        hostname = item.patch.get("hostname", item.existing.hostname if item.existing else None)
+        name = item.patch.get("name", item.existing.name if item.existing else None)
+        if hostname:
+            by_hostname[hostname].append(item.node_id)
+        if name:
+            by_name[name].append(item.node_id)
+    return by_hostname, by_name
+
+
+def _check_planned_hierarchy(nodes: list[Node], plan: list[PlannedNode]) -> None:
+    parents = {node.id: node.parent_node_id for node in nodes}
+    attached = {item.node_id: item.patch["parent_node_id"] for item in plan if "parent_node_id" in item.patch}
+    parents.update(attached)
+    for node_id, parent_id in attached.items():
+        visited = {node_id}
+        current = parent_id
+        while current is not None:
+            if current in visited:
+                raise ValueError("Collector parent hints would create a hierarchy cycle")
+            visited.add(current)
+            current = parents.get(current)
+
+
+def _build_sync_plan(
+    team_nodes: list[Node],
+    *,
+    source_id: uuid.UUID,
+    run_id: uuid.UUID,
+    incoming: list[dict],
+    allowed_kinds: list[str] | None,
+    reconcile_missing: bool,
+) -> tuple[list[PlannedNode], list[dict]]:
+    by_external_id = defaultdict(list)
+    by_hostname = defaultdict(list)
+    by_source_name = defaultdict(list)
+    for node in team_nodes:
+        if node.hostname:
+            by_hostname[node.hostname].append(node)
+        if node.inventory_source_id == source_id:
+            if node.external_id:
+                by_external_id[node.external_id].append(node)
+            by_source_name[(node.kind, node.name)].append(node)
+
+    plan: list[PlannedNode] = []
+    used_targets: set[uuid.UUID] = set()
+    used_identities: set[tuple] = set()
+    for index, data in enumerate(incoming):
+        kind = data.get("kind", "device")
+        if kind in KNOWLEDGE_KINDS:
+            raise ValueError(f"Knowledge kind '{kind}' cannot be written by an inventory collector")
+        if allowed_kinds and kind not in allowed_kinds:
+            raise ValueError(f"Kind '{kind}' is not allowed by this registration token")
+        external_id = data.get("external_id")
+        hostname = data.get("hostname")
+        # A source external ID is primary. Hostname remains a fallback for
+        # older collectors and for replacement containers on the same host.
+        identity = ("external_id", external_id) if external_id else (
+            ("hostname", hostname) if hostname else ("legacy_name", kind, data["name"])
+        )
+        if identity in used_identities:
+            raise ValueError(f"Duplicate collector identity for '{data['name']}'")
+        used_identities.add(identity)
+        node = _match_node(
+            data, source_id=source_id, by_external_id=by_external_id,
+            by_hostname=by_hostname, by_source_name=by_source_name,
+        )
+        target_id = node.id if node else uuid.uuid5(run_id, str(index))
+        if target_id in used_targets:
+            raise ValueError(f"Multiple input records resolve to node '{data['name']}'")
+        used_targets.add(target_id)
+        legacy_managed = has_legacy_observations(node, source_id=source_id)
+        patch, values = collector_patch(node, data, legacy_managed=legacy_managed)
+        plan.append(PlannedNode(target_id, node, data, patch, values, legacy_managed))
+
+    parent_hosts, parent_names = _parent_candidates(team_nodes, plan)
+    changes: list[dict] = []
+    for item in plan:
+        node, data = item.existing, item.data
+        hint = reported_parent(data)
+        if hint:
+            candidates = [value for value in parent_hosts.get(hint, ()) if value != item.node_id]
+            if not candidates:
+                candidates = [value for value in parent_names.get(hint, ()) if value != item.node_id]
+            if len(candidates) == 1:
+                item.patch, item.collector_values = collector_patch(
+                    node, data, legacy_managed=item.legacy_managed, parent_id=candidates[0]
+                )
+        if not node or node.inventory_source_id != source_id:
+            item.patch["inventory_source_id"] = source_id
+        if data.get("external_id") and (not node or node.external_id != data["external_id"]):
+            item.patch["external_id"] = data["external_id"]
+        parent_id = item.patch.get("parent_node_id")
+        changes.append({
+            "action": "create" if not node else "update" if item.patch else "unchanged",
+            "node_id": str(node.id) if node else None,
+            "external_id": item.patch.get("external_id", node.external_id if node else None),
+            "name": item.patch.get("name", node.name if node else data["name"]),
+            "hostname": item.patch.get("hostname", node.hostname if node else data.get("hostname")),
+            "changed_fields": list(item.patch),
+            "_updated_at": node.updated_at.isoformat() if node else None,
+            "_parent_id": str(parent_id) if parent_id else None,
+        })
+
+    _check_planned_hierarchy(team_nodes, plan)
+    if reconcile_missing:
+        for node in team_nodes:
+            if (
+                node.inventory_source_id == source_id and node.id not in used_targets
+                and node.lifecycle_status == "active" and node.kind not in KNOWLEDGE_KINDS
+            ):
+                changes.append({
+                    "action": "missing", "node_id": str(node.id), "external_id": node.external_id,
+                    "name": node.name, "hostname": node.hostname, "changed_fields": [],
+                    "_updated_at": node.updated_at.isoformat(),
+                    "_last_seen_at": node.last_seen_at.isoformat() if node.last_seen_at else None,
+                })
+
+    return plan, changes
 
 
 async def get_or_create_source(
@@ -59,6 +210,10 @@ async def get_or_create_source(
         )
         db.add(source)
     else:
+        if source.registration_token_id and source.registration_token_id != rt.id:
+            previous = await db.get(RegistrationToken, source.registration_token_id)
+            if previous and previous.is_active and not previous.is_expired:
+                raise ValueError("This inventory source is already bound to another active registration token")
         source.registration_token_id = rt.id
         source.name = payload.source_name
         source.source_type = payload.source_type
@@ -67,70 +222,31 @@ async def get_or_create_source(
     return source
 
 
+async def _team_nodes(db: AsyncSession, *, team_id: uuid.UUID) -> list[Node]:
+    stmt = select(Node).where(Node.team_id == team_id).order_by(Node.id)
+    result = await db.scalars(stmt)
+    return list(result)
+
+
 async def create_sync_preview(
     db: AsyncSession, *, rt: RegistrationToken, payload: InventorySyncPreviewRequest
 ) -> InventorySyncRun:
     now = datetime.now(timezone.utc)
     source = await get_or_create_source(db, rt=rt, payload=payload)
-    result = await db.execute(select(Node).where(Node.team_id == rt.team_id))
-    team_nodes = list(result.scalars().all())
-
-    by_source_external = {
-        (node.inventory_source_id, node.external_id): node
-        for node in team_nodes if node.external_id
-    }
-    by_hostname = {node.hostname: node for node in team_nodes if node.hostname}
-    by_name = {node.name: node for node in team_nodes}
-    matched_ids: set[uuid.UUID] = set()
-    changes: list[dict] = []
-    proposed: list[dict] = []
-
-    for item in payload.nodes:
-        if rt.allowed_kinds and item.kind not in rt.allowed_kinds:
-            raise ValueError(f"Kind '{item.kind}' is not allowed by this registration token")
-        data = item.model_dump(mode="json")
-        node = None
-        if item.external_id:
-            node = by_source_external.get((source.id, item.external_id))
-        if node is None and item.hostname:
-            node = by_hostname.get(item.hostname)
-        if node is None:
-            node = by_name.get(item.name)
-        if node and node.inventory_source_id not in (None, source.id):
-            raise ValueError(
-                f"Node '{node.name}' is already managed by another inventory source"
-            )
-        if node and node.id in matched_ids:
-            raise ValueError(f"Multiple input records resolve to node '{node.name}'")
-        proposed.append(data)
-        if node is None:
-            changes.append({
-                "action": "create", "node_id": None, "external_id": item.external_id,
-                "name": item.name, "hostname": item.hostname, "changed_fields": list(SYNC_FIELDS),
-            })
-        else:
-            matched_ids.add(node.id)
-            fields = _changed_fields(node, data)
-            if node.inventory_source_id != source.id:
-                fields.append("inventory_source_id")
-            changes.append({
-                "action": "update" if fields else "unchanged", "node_id": str(node.id),
-                "external_id": item.external_id, "name": item.name,
-                "hostname": item.hostname, "changed_fields": fields,
-            })
-
-    if payload.reconcile_missing:
-        for node in team_nodes:
-            if node.inventory_source_id == source.id and node.id not in matched_ids:
-                changes.append({
-                    "action": "missing", "node_id": str(node.id), "external_id": node.external_id,
-                    "name": node.name, "hostname": node.hostname, "changed_fields": [],
-                })
+    run_id = uuid.uuid4()
+    proposed = [item.model_dump(mode="json", exclude_unset=True) for item in payload.nodes]
+    team_nodes = await _team_nodes(db, team_id=rt.team_id)
+    _, changes = _build_sync_plan(
+        team_nodes, source_id=source.id, run_id=run_id, incoming=proposed,
+        allowed_kinds=rt.allowed_kinds, reconcile_missing=payload.reconcile_missing,
+    )
 
     summary = {key: sum(1 for change in changes if change["action"] == key)
                for key in ("create", "update", "unchanged", "missing")}
     run = InventorySyncRun(
+        id=run_id,
         team_id=rt.team_id,
+        created_at=now,
         source_id=source.id,
         registration_token_id=rt.id,
         status="previewed",
@@ -179,37 +295,68 @@ async def apply_sync_run(
     if run.team_id != rt.team_id:
         raise PermissionError("Registration token does not belong to this sync run")
 
-    counts = {"created": 0, "updated": 0, "unchanged": 0, "retired": 0}
-    input_changes = [change for change in run.changes if change["action"] != "missing"]
-    for data, preview_change in zip(run.proposed_nodes, input_changes, strict=True):
-        before = None
-        if preview_change.get("node_id"):
-            existing = await db.get(Node, uuid.UUID(preview_change["node_id"]))
-            if existing:
-                before = node_snapshot(existing)
-        node, created = await register_or_update_node_with_token(
-            db, rt=rt, data=dict(data), allow_create=not rt.is_exhausted
+    source = run.source
+    if source.last_success_at and source.last_success_at >= run.created_at:
+        newer = await db.scalar(
+            select(InventorySyncRun.id)
+            .where(
+                InventorySyncRun.source_id == run.source_id,
+                InventorySyncRun.status == "applied",
+                InventorySyncRun.created_at > run.created_at,
+            )
+            .limit(1)
         )
-        if node is None:
-            raise ValueError("Registration token usage limit prevents creating a previewed node")
-        expected_node_id = preview_change.get("node_id")
-        if expected_node_id and node.id != uuid.UUID(expected_node_id):
-            raise ValueError("Inventory changed after preview; create a new preview")
-        if not expected_node_id and not created:
-            raise ValueError("Inventory changed after preview; create a new preview")
-        node.inventory_source_id = run.source_id
-        node.external_id = data.get("external_id")
-        node.tags = list(data.get("tags") or [])
-        node.meta = dict(data.get("meta") or {})
-        if data.get("parent_hostname") and node.parent_node_id is None:
-            node.meta.setdefault("parent_hostname", data["parent_hostname"])
-        node.last_seen_source = f"sync:{run.source.source_key}"
-        await db.flush()
+        if newer:
+            raise ValueError("A newer snapshot has already been applied; create a new preview")
+    if retire_missing and not run.reconcile_missing:
+        raise ValueError("Retiring missing records requires a complete collector snapshot")
+
+    # The route holds the team write lock before loading either the run or nodes.
+    team_nodes = await _team_nodes(db, team_id=run.team_id)
+    plan, changes = _build_sync_plan(
+        team_nodes, source_id=run.source_id, run_id=run.id, incoming=run.proposed_nodes,
+        allowed_kinds=rt.allowed_kinds, reconcile_missing=run.reconcile_missing,
+    )
+    if changes != run.changes:
+        raise ValueError("Inventory changed after preview; create a new preview")
+
+    created_count = sum(item.existing is None for item in plan)
+    if created_count and rt.max_uses is not None and rt.use_count + created_count > rt.max_uses:
+        raise ValueError("Registration token usage limit prevents creating a previewed node")
+    rt.use_count += created_count
+
+    # Flush all creations before adding edges so a child can refer to a
+    # parent created anywhere in this same snapshot.
+    applied: list[tuple[PlannedNode, Node, dict | None, uuid.UUID | None]] = []
+    for item in plan:
+        node = item.existing
+        before = node_snapshot(node) if node else None
+        patch = dict(item.patch)
+        parent_id = patch.pop("parent_node_id", None)
+        if node:
+            for field, value in patch.items():
+                setattr(node, field, value)
+            node.collector_values = item.collector_values
+        else:
+            node = Node(id=item.node_id, team_id=run.team_id, collector_values=item.collector_values, **patch)
+            db.add(node)
+        observe_node(node, now=now, source=f"sync:{source.source_key}"[:100], content_changed=bool(item.patch))
+        applied.append((item, node, before, parent_id))
+    await db.flush()
+    for _, node, _, parent_id in applied:
+        if parent_id:
+            node.parent_node_id = parent_id
+            node.updated_at = now
+    await db.flush()
+
+    counts = {"created": 0, "updated": 0, "unchanged": 0, "retired": 0}
+    for item, node, before, _ in applied:
+        created = item.existing is None
         after = node_snapshot(node)
         if created:
             counts["created"] += 1
             action = "node.created"
-        elif preview_change["action"] == "unchanged":
+        elif not item.patch:
             counts["unchanged"] += 1
             continue
         else:
@@ -228,11 +375,12 @@ async def apply_sync_run(
             if change["action"] != "missing" or not change.get("node_id"):
                 continue
             node = await db.get(Node, uuid.UUID(change["node_id"]))
-            if not node or node.inventory_source_id != run.source_id:
+            if not node or node.inventory_source_id != run.source_id or node.lifecycle_status != "active":
                 continue
             before = node_snapshot(node)
             node.lifecycle_status = "retired"
             node.reviewed_at = now
+            node.reviewed_by_id = actor_user_id
             await db.flush()
             counts["retired"] += 1
             await record_audit_event(
